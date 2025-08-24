@@ -1,0 +1,241 @@
+blueprint:
+  name: UniFi Voucher Generator mit Device-Auswahl
+  description: >-
+    Erstellt UniFi Guest Voucher und zeigt auf NSPanel und Handy.
+    
+    Version 1.0.0 - Initial Release
+    - Device-Auswahl für NSPanel und Handy
+    - Doppelter NSPanel-Aufruf (löst Leer-Problem)
+    - Wait-Template für sicheren Code
+  domain: automation
+  author: HA Community
+  
+  input:
+    trigger_button:
+      name: Auslöse-Button
+      description: >-
+        Button der die Voucher-Erstellung auslöst.
+        NICHT den UniFi Create Button verwenden!
+      selector:
+        entity:
+          filter:
+            - domain: input_button
+            - domain: binary_sensor
+          multiple: false
+    
+    voucher_create_button:
+      name: UniFi Voucher Create Button
+      description: Der Create Button aus der UniFi Integration
+      selector:
+        entity:
+          filter:
+            domain: button
+            integration: unifi_voucher
+          multiple: false
+    
+    voucher_sensor:
+      name: UniFi Voucher Sensor
+      description: Der Sensor mit dem Voucher Code
+      selector:
+        entity:
+          filter:
+            domain: sensor
+            integration: unifi_voucher
+          multiple: false
+    
+    nspanel_device:
+      name: NSPanel Device
+      description: Wähle dein NSPanel aus ESPHome
+      selector:
+        device:
+          filter:
+            integration: esphome
+          multiple: false
+    
+    mobile_device:
+      name: Handy für Benachrichtigung
+      description: Wähle dein Smartphone
+      selector:
+        device:
+          filter:
+            integration: mobile_app
+          multiple: false
+    
+    notification_title:
+      name: Handy Titel
+      description: Titel der Handy-Benachrichtigung
+      default: "🔑 WLAN Gast-Code"
+      selector:
+        text:
+    
+    nspanel_label:
+      name: NSPanel Überschrift
+      description: Label für NSPanel Notification
+      default: "GAST-WLAN"
+      selector:
+        text:
+    
+    wait_timeout:
+      name: Maximale Wartezeit
+      description: Sekunden auf neuen Code warten
+      default: 20
+      selector:
+        number:
+          min: 10
+          max: 60
+          step: 5
+          unit_of_measurement: "s"
+    
+    auto_clear_time:
+      name: Auto-Clear nach
+      description: NSPanel Notification löschen nach (0 = nie)
+      default: 60
+      selector:
+        number:
+          min: 0
+          max: 300
+          step: 30
+          unit_of_measurement: "s"
+    
+    persistent_mobile:
+      name: Persistente Handy-Nachricht
+      description: Nachricht bleibt in Benachrichtigungsleiste
+      default: true
+      selector:
+        boolean:
+
+mode: single
+max_exceeded: silent
+
+trigger:
+  - platform: state
+    entity_id: !input trigger_button
+
+variables:
+  # Inputs direkt holen
+  voucher_sensor: !input voucher_sensor
+  nspanel_device: !input nspanel_device
+  mobile_device: !input mobile_device
+  
+  # Device-Namen in Service-Namen umwandeln
+  nspanel_service: >-
+    {% if nspanel_device %}
+      {% set name = device_attr(nspanel_device, 'name') %}
+      {% if name %}
+        esphome.{{ name | lower | replace(' ', '_') | replace('-', '_') }}_notification_show
+      {% else %}
+        none
+      {% endif %}
+    {% else %}
+      none
+    {% endif %}
+  
+  mobile_service: >-
+    {% if mobile_device %}
+      {% set name = device_attr(mobile_device, 'name') %}
+      {% if name %}
+        notify.mobile_app_{{ name | lower | replace(' ', '_') | replace('-', '_') }}
+      {% else %}
+        none
+      {% endif %}
+    {% else %}
+      none
+    {% endif %}
+
+action:
+  # Alten Code merken
+  - variables:
+      alter_code: "{{ states(voucher_sensor) }}"
+  
+  # Neuen Voucher erstellen
+  - service: button.press
+    target:
+      entity_id: !input voucher_create_button
+  
+  # Warten bis neuer Code da ist
+  - wait_template: "{{ states(voucher_sensor) != alter_code and states(voucher_sensor) not in ['unknown', 'unavailable', ''] }}"
+    timeout: !input wait_timeout
+    continue_on_timeout: false
+  
+  # Neuen Code und Infos holen
+  - variables:
+      neuer_code: "{{ states(voucher_sensor) }}"
+      wlan_name: "{{ state_attr(voucher_sensor, 'wlan_name') | default('Gast') }}"
+      duration: "{{ state_attr(voucher_sensor, 'duration') | default('24h') }}"
+      persistent: !input persistent_mobile
+      clear_time: !input auto_clear_time
+  
+  # Handy-Notification senden
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ mobile_service != 'none' }}"
+        sequence:
+          - service: "{{ mobile_service }}"
+            data:
+              title: !input notification_title
+              message: |
+                Code: {{ neuer_code }}
+                WLAN: {{ wlan_name }}
+                Gültig: {{ duration }}
+              data:
+                persistent: "{{ persistent }}"
+                priority: "{{ 'high' if persistent else 'normal' }}"
+                importance: "{{ 'high' if persistent else 'default' }}"
+                ttl: "{{ 0 if persistent else 300 }}"
+                tag: "voucher_{{ neuer_code | replace('-', '_') }}"
+                channel: "Gast_WLAN"
+                notification_icon: "mdi:wifi-lock"
+                color: "#2196F3"
+            continue_on_error: true
+  
+  # NSPanel Notification (mit Doppel-Aufruf!)
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ nspanel_service != 'none' }}"
+        sequence:
+          # ERSTER Aufruf (Dummy/Wake-up)
+          - service: "{{ nspanel_service }}"
+            data:
+              label: !input nspanel_label
+              message: " "
+            continue_on_error: true
+          
+          # Kurz warten
+          - delay:
+              milliseconds: 500
+          
+          # ZWEITER Aufruf (mit echtem Code)
+          - service: "{{ nspanel_service }}"
+            data:
+              label: !input nspanel_label
+              message: "{{ neuer_code }}"
+            continue_on_error: true
+          
+          # Optional: Auto-Clear
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ clear_time > 0 }}"
+                sequence:
+                  - delay:
+                      seconds: "{{ clear_time }}"
+                  
+                  - service: "{{ nspanel_service | replace('_notification_show', '_notification_clear') }}"
+                    continue_on_error: true
+  
+  # Fallback wenn keine Devices ausgewählt
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ mobile_service == 'none' and nspanel_service == 'none' }}"
+        sequence:
+          - service: persistent_notification.create
+            data:
+              title: "✅ Voucher erstellt"
+              message: |
+                **Code:** {{ neuer_code }}
+                **WLAN:** {{ wlan_name }}
+                
+                ⚠️ Kein Ausgabegerät konfiguriert!
